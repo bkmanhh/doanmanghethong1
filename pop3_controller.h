@@ -1,6 +1,7 @@
-// pop3_controller.h
 #ifndef POP3_CONTROLLER_H
 #define POP3_CONTROLLER_H
+
+#include <string>
 
 #include "cli_view.h"
 #include "email_storage.h"
@@ -8,22 +9,16 @@
 
 class POP3ClientController {
 private:
-    static constexpr int MAX_LOGIN = 3;
-
     POP3Client client;
-    CLIView view;
     EmailStorage storage;
+    CLIView view;
+    bool running;
 
-    void handleConnect();
-    void handleLogin();
-    void handleList();
-    void handleDownload();
-    void handleDelete();
-    void handleQuit();
+    void handleCommand(const std::string& cmdLine);
 
 public:
-    POP3ClientController();
+    explicit POP3ClientController(const std::string& inboxDir = "Inbox");
     void run();
 };
 
-#endif 
+#endif // POP3_CONTROLLER_H

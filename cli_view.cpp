@@ -1,122 +1,78 @@
-// cli_view.cpp
 #include "cli_view.h"
 
 #include <iomanip>
+#include <iostream>
 
-#ifdef _WIN32
-#include <conio.h>
-#endif
-
-CLIView::CLIView(std::istream& in, std::ostream& out)
-    : input(in), output(out) {}
-
-void CLIView::showMenu(POP3State state) const {
-    std::string stateLabel = "CLOSED";
-    switch (state) {
-        case POP3State::CLOSED:
-            stateLabel = "CLOSED";
-            break;
-        case POP3State::AUTHORIZATION:
-            stateLabel = "AUTHORIZATION";
-            break;
-        case POP3State::TRANSACTION:
-            stateLabel = "TRANSACTION";
-            break;
-        case POP3State::UPDATE:
-            stateLabel = "UPDATE";
-            break;
-    }
-
-    output << "\n================ POP3 CLIENT ================" << '\n';
-    output << "Trang thai phien: " << stateLabel << '\n';
-    output << "1. Ket noi toi POP3 Server" << '\n';
-    output << "2. Dang nhap hop thu (USER / PASS)" << '\n';
-    output << "3. Xem danh sach email (LIST / UIDL)" << '\n';
-    output << "4. Tai email ve may (.eml)" << '\n';
-    output << "5. Danh dau xoa email (DELE)" << '\n';
-    output << "6. Dang xuat / Thoat phien (QUIT)" << '\n';
-    output << "=============================================" << '\n';
+void CLIView::showWelcome() {
+    std::cout << "POP3 Client" << std::endl;
 }
 
-std::string CLIView::readInput(const std::string& prompt) const {
-    if (!prompt.empty()) {
-        output << prompt;
-        output.flush();
-    }
+void CLIView::showHelp() {
+    std::cout << std::left << std::setw(36) << "open <host> [port]" << "Ket noi POP3 server (mac dinh port 110)" << std::endl;
+    std::cout << std::left << std::setw(36) << "login <user>" << "Dang nhap (nhap user truoc, mat khau sau)" << std::endl;
+    std::cout << std::left << std::setw(36) << "list" << "Xem danh sach email (LIST / UIDL)" << std::endl;
+    std::cout << std::left << std::setw(36) << "retr <stt>" << "Tai email ve thu muc Inbox (.eml)" << std::endl;
+    std::cout << std::left << std::setw(36) << "dele <stt>" << "Danh dau xoa email (DELE)" << std::endl;
+    std::cout << std::left << std::setw(36) << "close" << "Dong ket noi hien tai" << std::endl;
+    std::cout << std::left << std::setw(36) << "quit" << "Thoat chuong trinh (QUIT)" << std::endl;
+    std::cout << std::left << std::setw(36) << "help" << "Xem danh sach lenh" << std::endl;
+}
+
+std::string CLIView::readCommandLine() {
+    std::cout << "pop3client>";
     std::string line;
-    if (!std::getline(input, line)) {
+    if (!std::getline(std::cin, line)) {
+        return "quit";
+    }
+    size_t start = line.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) {
         return "";
     }
-    if (!line.empty() && line.back() == '\r') {
-        line.pop_back();
-    }
-    return line;
+    size_t end = line.find_last_not_of(" \t\r\n");
+    return line.substr(start, end - start + 1);
 }
 
-std::string readPasswordFallback(std::istream& in, std::ostream& out, const std::string& prompt) {
-    out << prompt;
-    out.flush();
+std::string CLIView::readPassword() {
+    std::cout << "Password: ";
     std::string pass;
-    if (!std::getline(in, pass)) {
+    if (!std::getline(std::cin, pass)) {
         return "";
     }
-    if (!pass.empty() && pass.back() == '\r') {
-        pass.pop_back();
+    size_t end = pass.find_last_not_of("\r\n");
+    if (end == std::string::npos) {
+        return "";
     }
-    return pass;
+    return pass.substr(0, end + 1);
 }
 
-std::string CLIView::readPassword(const std::string& prompt) const {
-#ifdef _WIN32
-    if (&input == &std::cin) {
-        output << prompt;
-        output.flush();
-        std::string pass;
-        char ch;
-        while ((ch = _getch()) != '\r' && ch != '\n') {
-            if (ch == '\b' || ch == 127) {
-                if (!pass.empty()) {
-                    pass.pop_back();
-                    output << "\b \b";
-                    output.flush();
-                }
-            } else if (static_cast<unsigned char>(ch) >= 32) {
-                pass.push_back(ch);
-                output << '*';
-                output.flush();
-            }
-        }
-        output << '\n';
-        return pass;
-    }
-#endif
-    return readPasswordFallback(input, output, prompt);
+void CLIView::showMessage(const std::string& msg) {
+    std::cout << msg << std::endl;
 }
 
-void CLIView::showMessage(const std::string& msg) const {
-    output << msg << '\n';
-}
-
-void CLIView::showMailList(const std::vector<EmailInfo>& emails) const {
+void CLIView::showEmailList(const std::vector<EmailInfo>& emails) {
     if (emails.empty()) {
-        output << "Hop thu rong." << '\n';
+        std::cout << "Hop thu hien tai khong co email nao." << std::endl;
         return;
     }
+    std::cout << std::left
+              << std::setw(6) << "STT"
+              << std::setw(24) << "UID"
+              << std::setw(14) << "Kich thuoc(B)"
+              << "Trang thai" << std::endl;
+    for (const auto& item : emails) {
+        std::string status = item.deleted ? "DELETED" : (item.downloaded ? "DOWNLOADED" : "UNREAD");
+        std::cout << std::left
+                  << std::setw(6) << item.msgNumber
+                  << std::setw(24) << (item.uid.empty() ? "-" : item.uid)
+                  << std::setw(14) << item.sizeOctets
+                  << status << std::endl;
+    }
+}
 
-    output << "\n--- DANH SACH EMAIL ---" << '\n';
-    output << std::left
-           << std::setw(6) << "STT"
-           << std::setw(28) << "UID"
-           << std::setw(16) << "Kich thuoc (B)"
-           << "Trang thai" << '\n';
-    output << "----------------------------------------------------------------" << '\n';
-
-    for (const auto& mail : emails) {
-        std::string status = mail.deleted ? "[Da xoa]" : (mail.downloaded ? "[Da tai]" : "Binh thuong");
-        output << std::left
-               << std::setw(6) << mail.msgNumber
-               << std::setw(28) << mail.uid
-               << std::setw(16) << mail.sizeOctets
-               << status << '\n';
+void CLIView::showEmailContent(int msgNum, const std::string& content, const std::string& savedPath) {
+    std::cout << "--- Noi dung email #" << msgNum << " ---" << std::endl;
+    std::cout << content << std::endl;
+    if (!savedPath.empty()) {
+        std::cout << "Da luu file: " << savedPath << std::endl;
     }
 }
