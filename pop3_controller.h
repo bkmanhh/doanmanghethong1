@@ -3,7 +3,7 @@
 
 #include <string>
 
-#include "cli_view.h"
+#include "cli.h"
 #include "email_storage.h"
 #include "pop3_client.h"
 
@@ -11,7 +11,7 @@ class POP3ClientController {
 private:
     POP3Client client;
     EmailStorage storage;
-    CLIView view;
+    CmdLineInterface view;
     bool running;
 
     void handleCommand(const std::string& cmdLine);

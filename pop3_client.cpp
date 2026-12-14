@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <fstream>
 #include <sstream>
 
 namespace {
@@ -16,6 +17,35 @@ std::string trimCr(std::string s) {
         s.pop_back();
     }
     return s;
+}
+
+std::string sanitizeUidFileName(const std::string& uid) {
+    std::string safe;
+    safe.reserve(uid.size());
+    for (unsigned char ch : uid) {
+        if ((ch >= 'a' && ch <= 'z') ||
+            (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') ||
+            ch == '-' || ch == '_' || ch == '.') {
+            safe.push_back(static_cast<char>(ch));
+        } else {
+            safe.push_back('_');
+        }
+    }
+    return safe.empty() ? "email" : safe;
+}
+
+bool isEmailSavedLocally(const std::string& uid) {
+    if (uid.empty()) {
+        return false;
+    }
+    std::string clean = sanitizeUidFileName(uid);
+    std::ifstream f1("Inbox/" + clean + ".eml", std::ios::binary);
+    if (f1.good()) {
+        return true;
+    }
+    std::ifstream f2("Inbox\\" + clean + ".eml", std::ios::binary);
+    return f2.good();
 }
 } // namespace
 
@@ -244,6 +274,16 @@ bool POP3Client::listEmails(std::string& statusMsg) {
             for (auto& item : parsed) {
                 if (item.msgNumber == num) {
                     item.uid = uid;
+                    for (const auto& oldItem : emails) {
+                        if (!oldItem.uid.empty() && oldItem.uid == uid) {
+                            item.downloaded = oldItem.downloaded;
+                            item.deleted = oldItem.deleted;
+                            break;
+                        }
+                    }
+                    if (!item.downloaded && isEmailSavedLocally(uid)) {
+                        item.downloaded = true;
+                    }
                     break;
                 }
             }
