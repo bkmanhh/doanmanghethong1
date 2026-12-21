@@ -1,42 +1,66 @@
-#ifndef POP3_CLIENT_H
-#define POP3_CLIENT_H
+#ifndef _POP3_CLIENT_H_
+#define _POP3_CLIENT_H_
 
 #include <string>
-#include <vector>
-
-#include "pop3_types.h"
+#include <functional>
+#include "cli.h"
 #include "tcpclient.h"
+#include "email_storage.h"
 
-class POP3Client : public TcpClient {
-private:
-    POP3State state;
-    int failedLoginCount;
-    int maxLoginAttempts;
-    std::vector<EmailInfo> emails;
-
-    bool sendCommand(const std::string& cmd);
-    bool recvSingleLine(std::string& resp);
-    bool recvMultiLine(std::vector<std::string>& lines);
-    bool parseStatResponse(const std::string& resp, int& msgCount, long& totalBytes);
-    bool parseListLine(const std::string& line, int& msgNum, long& sizeOctets);
-    bool parseUidlLine(const std::string& line, int& msgNum, std::string& uid);
-    static std::string unstuffAndJoin(const std::vector<std::string>& lines);
-
-public:
-    explicit POP3Client(int maxLogin = 3);
-    ~POP3Client();
-
-    POP3State getState() const { return state; }
-    int getFailedLoginCount() const { return failedLoginCount; }
-    const std::vector<EmailInfo>& getEmailList() const { return emails; }
-
-    bool open(const std::string& host, unsigned short port = 110);
-    bool login(const std::string& user, const std::string& pass, std::string& statusMsg);
-    bool listEmails(std::string& statusMsg);
-    bool retrieveEmail(int n, std::string& content, std::string& statusMsg);
-    bool deleteEmail(int n, std::string& statusMsg);
-    bool quit(std::string& statusMsg);
-    void close();
+// Trang thai cua phien lam viec POP3
+enum Pop3State
+{
+    POP3_DISCONNECTED = 0,   // chua ket noi
+    POP3_AUTHORIZATION,      // da ket noi, chua dang nhap
+    POP3_TRANSACTION         // da dang nhap
 };
 
-#endif 
+/**
+ *  POP3 client co giao dien command-line
+ *  - ke thua CmdLineInterface: vong lap nhap lenh
+ *  - ke thua TcpClient: ket noi TCP toi server
+ */
+class Pop3Client : public CmdLineInterface, public TcpClient
+{
+public:
+    Pop3Client();
+    ~Pop3Client();
+
+    Pop3State getState() const { return state; }
+
+    // Goi khi thoat chuong trinh: neu dang ket noi thi gui QUIT
+    void logoutIfNeeded();
+
+protected:
+    virtual void initCmd();
+
+private:
+    Pop3State state;
+    string    serverHost;
+    string    userName;
+    int       markedDeleted;   // so thu da danh dau xoa trong phien nay
+    EmailStorage storage;      // luu email vao thu muc Inbox
+
+    // ---- Cac lenh nguoi dung ----
+    void doHelp(string argv[], int argc);
+    void doConnect(string argv[], int argc);    // open  <host> [port]
+    void doLogin(string argv[], int argc);      // login <user>
+    void doList(string argv[], int argc);       // list
+    void doDownload(string argv[], int argc);   // retr  <stt>
+    void doDelete(string argv[], int argc);     // dele  <stt>
+    void doClose(string argv[], int argc);      // close: dong ket noi hien tai
+    void doLogout(string argv[], int argc);     // gui QUIT va ngat ket noi (dung khi quit)
+
+    // ---- Ham ho tro giao thuc POP3 ----
+    // Gui 1 lenh, doc dong trang thai.
+    // Tra ve: 1 = +OK, 0 = -ERR, -1 = loi ket noi (da dong ket noi)
+    int  execCommand(const string& cmd, string& text);
+    int  readStatus(string& text);
+    // Doc cac dong cho den dong ".", moi dong (da bo dot-stuffing) goi handler
+    bool readMultiLine(const function<void(const string&)>& handler);
+    bool requireLogin();
+    void connectionLost();
+    void resetConnection();
+};
+
+#endif // _POP3_CLIENT_H_

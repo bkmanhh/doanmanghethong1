@@ -1,396 +1,502 @@
-#include "pop3_client.h"
+#include "pop3client.h"
 
-#include <cctype>
-#include <cstdlib>
+#include <iostream>
+#include <iomanip>
 #include <fstream>
 #include <sstream>
+#include <vector>
+#include <map>
+#include <utility>
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
 
-namespace {
-constexpr size_t LINE_BUF_SIZE = 4096;
+using namespace std;
 
-bool startsWith(const std::string& str, const std::string& prefix) {
-    return str.compare(0, prefix.size(), prefix) == 0;
+static const unsigned int LINE_BUF = 8192;      // kich thuoc buffer doc 1 dong
+static const char* INBOX_DIR       = "Inbox";   // thu muc luu file .eml
+static const char* DEFAULT_PROMPT  = "pop3> ";
+static const char* DEFAULT_PORT    = "110";
+
+// ============================================================
+//  Ham tien ich
+// ============================================================
+
+static string trim(const string& s)
+{
+    size_t b = 0, e = s.size();
+    while (b < e && isspace((unsigned char)s[b])) b++;
+    while (e > b && isspace((unsigned char)s[e - 1])) e--;
+    return s.substr(b, e - b);
 }
 
-std::string trimCr(std::string s) {
-    if (!s.empty() && s.back() == '\r') {
-        s.pop_back();
-    }
-    return s;
+// parseCmd cua CLI co the them 1 tham so rong khi dong lenh co khoang trang o cuoi
+static int realArgc(string argv[], int argc)
+{
+    while (argc > 0 && argv[argc - 1].empty()) argc--;
+    return argc;
 }
 
-std::string sanitizeUidFileName(const std::string& uid) {
-    std::string safe;
-    safe.reserve(uid.size());
-    for (unsigned char ch : uid) {
-        if ((ch >= 'a' && ch <= 'z') ||
-            (ch >= 'A' && ch <= 'Z') ||
-            (ch >= '0' && ch <= '9') ||
-            ch == '-' || ch == '_' || ch == '.') {
-            safe.push_back(static_cast<char>(ch));
-        } else {
-            safe.push_back('_');
-        }
-    }
-    return safe.empty() ? "email" : safe;
+static bool parseMsgNumber(const string& s, int& n)
+{
+    if (s.empty() || s.size() > 9) return false;
+    for (size_t i = 0; i < s.size(); i++)
+        if (!isdigit((unsigned char)s[i])) return false;
+    n = atoi(s.c_str());
+    return n > 0;
 }
 
-bool isEmailSavedLocally(const std::string& uid) {
-    if (uid.empty()) {
-        return false;
-    }
-    std::string clean = sanitizeUidFileName(uid);
-    std::ifstream f1("Inbox/" + clean + ".eml", std::ios::binary);
-    if (f1.good()) {
-        return true;
-    }
-    std::ifstream f2("Inbox\\" + clean + ".eml", std::ios::binary);
-    return f2.good();
+// Nhap mat khau (hien ro ky tu khi go)
+static string readPassword(const string& prompt)
+{
+    string pw;
+    cout << prompt << flush;
+    getline(cin, pw);
+    return pw;
 }
-} // namespace
 
-POP3Client::POP3Client(int maxLogin)
-    : state(POP3State::CLOSED),
-      failedLoginCount(0),
-      maxLoginAttempts(maxLogin > 0 ? maxLogin : 3) {}
+// ============================================================
+//  Khoi tao / huy
+// ============================================================
 
-POP3Client::~POP3Client() {
-    if (isConnected() || state != POP3State::CLOSED) {
+Pop3Client::Pop3Client() : CmdLineInterface(DEFAULT_PROMPT), storage(INBOX_DIR)
+{
+    state = POP3_DISCONNECTED;
+    markedDeleted = 0;
+    cmdDefaulID = 0;
+    initCmd();
+}
+
+Pop3Client::~Pop3Client()
+{
+    if (state != POP3_DISCONNECTED)
         close();
+}
+
+void Pop3Client::initCmd()
+{
+    addCmd("help",     CLI_CAST(&Pop3Client::doHelp));
+    addCmd("open",     CLI_CAST(&Pop3Client::doConnect));
+    addCmd("login",    CLI_CAST(&Pop3Client::doLogin));
+    addCmd("list",     CLI_CAST(&Pop3Client::doList));
+    addCmd("retr",     CLI_CAST(&Pop3Client::doDownload));
+    addCmd("dele",     CLI_CAST(&Pop3Client::doDelete));
+    addCmd("close",    CLI_CAST(&Pop3Client::doClose));
+}
+
+void Pop3Client::logoutIfNeeded()
+{
+    if (state != POP3_DISCONNECTED)
+    {
+        string dummy[1];
+        doLogout(dummy, 0);
     }
 }
 
-bool POP3Client::sendCommand(const std::string& cmd) {
-    if (!isConnected()) {
-        return false;
-    }
-    std::string wire = cmd + "\r\n";
-    int sent = sendStringRequest(wire);
-    return sent > 0 && static_cast<size_t>(sent) == wire.size();
+// ============================================================
+//  Ham ho tro giao thuc
+// ============================================================
+
+void Pop3Client::resetConnection()
+{
+    close();                    // TcpClient::close()
+    state = POP3_DISCONNECTED;
+    markedDeleted = 0;
+    userName.clear();
+    setCmdPrompt(DEFAULT_PROMPT);
 }
 
-bool POP3Client::recvSingleLine(std::string& resp) {
-    char buf[LINE_BUF_SIZE];
-    int bytes = recvGetLine(buf, LINE_BUF_SIZE);
-    if (bytes <= 0) {
-        return false;
-    }
-    resp = trimCr(std::string(buf));
-    return true;
+void Pop3Client::connectionLost()
+{
+    cout << "Mat ket noi voi server (hoac het thoi gian cho phan hoi)\n";
+    resetConnection();
 }
 
-bool POP3Client::recvMultiLine(std::vector<std::string>& lines) {
-    lines.clear();
-    while (true) {
-        char buf[LINE_BUF_SIZE];
-        int bytes = recvGetLine(buf, LINE_BUF_SIZE);
-        if (bytes <= 0) {
+// Doc 1 dong trang thai. 1: +OK, 0: -ERR, -1: loi ket noi
+int Pop3Client::readStatus(string& text)
+{
+    char buf[LINE_BUF];
+    int n = recvGetLine(buf, LINE_BUF);
+    if (n <= 0)
+    {
+        text.clear();
+        connectionLost();
+        return -1;
+    }
+    string line(buf);
+    if (line.compare(0, 3, "+OK") == 0)
+    {
+        text = trim(line.substr(3));
+        return 1;
+    }
+    if (line.compare(0, 4, "-ERR") == 0)
+        text = trim(line.substr(4));
+    else
+        text = line;
+    return 0;
+}
+
+int Pop3Client::execCommand(const string& cmd, string& text)
+{
+    if (sendStringRequest(cmd + "\r\n") < 0)
+    {
+        connectionLost();
+        return -1;
+    }
+    return readStatus(text);
+}
+
+bool Pop3Client::readMultiLine(const function<void(const string&)>& handler)
+{
+    char buf[LINE_BUF];
+    while (true)
+    {
+        int n = recvGetLine(buf, LINE_BUF);
+        if (n <= 0)
+        {
+            connectionLost();
             return false;
         }
-        std::string line = trimCr(std::string(buf));
-        if (line == ".") {
-            break;
-        }
-        lines.push_back(line);
+        string line(buf);
+        if (line == ".")            // ket thuc phan hoi nhieu dong
+            return true;
+        if (!line.empty() && line[0] == '.')
+            line.erase(0, 1);       // bo dot-stuffing
+        handler(line);
+    }
+}
+
+bool Pop3Client::requireLogin()
+{
+    if (state == POP3_DISCONNECTED)
+    {
+        cout << "Chua ket noi toi server. Dung lenh: open <host> [port]\n";
+        return false;
+    }
+    if (state == POP3_AUTHORIZATION)
+    {
+        cout << "Chua dang nhap. Dung lenh: login <user>\n";
+        return false;
     }
     return true;
 }
 
-bool POP3Client::parseStatResponse(const std::string& resp, int& msgCount, long& totalBytes) {
-    if (!startsWith(resp, "+OK")) {
-        return false;
-    }
-    std::istringstream iss(resp.substr(3));
-    if (!(iss >> msgCount >> totalBytes)) {
-        msgCount = 0;
-        totalBytes = 0;
-    }
-    return true;
+// ============================================================
+//  Cac lenh
+// ============================================================
+
+void Pop3Client::doHelp(string argv[], int argc)
+{
+    cout << "Danh sach lenh:\n"
+         << "  open <host> [port]  Ket noi POP3 server (mac dinh port 110)\n"
+         << "  login <user>        Dang nhap (nhap user truoc, sau do nhap mat khau)\n"
+         << "  list                Xem danh sach email (LIST / UIDL)\n"
+         << "  retr <stt>          Tai email ve thu muc " << INBOX_DIR << " (.eml)\n"
+         << "  dele <stt>          Danh dau xoa email (DELE)\n"
+         << "  close               Dong ket noi hien tai\n"
+         << "  quit                Thoat chuong trinh (QUIT)\n"
+         << "  help                Xem danh sach lenh\n";
 }
 
-bool POP3Client::parseListLine(const std::string& line, int& msgNum, long& sizeOctets) {
-    std::istringstream iss(line);
-    return static_cast<bool>(iss >> msgNum >> sizeOctets);
-}
-
-bool POP3Client::parseUidlLine(const std::string& line, int& msgNum, std::string& uid) {
-    std::istringstream iss(line);
-    if (!(iss >> msgNum >> uid)) {
-        return false;
+// a) Ket noi toi server
+void Pop3Client::doConnect(string argv[], int argc)
+{
+    argc = realArgc(argv, argc);
+    if (argc < 2)
+    {
+        cout << "Cu phap: open <host> [port]\n";
+        return;
     }
-    return !uid.empty();
-}
-
-std::string POP3Client::unstuffAndJoin(const std::vector<std::string>& lines) {
-    std::string out;
-    for (const auto& rawLine : lines) {
-        std::string line = rawLine;
-        if (line.size() >= 2 && line[0] == '.' && line[1] == '.') {
-            line.erase(0, 1);
-        }
-        out += line;
-        out += "\r\n";
-    }
-    return out;
-}
-
-bool POP3Client::open(const std::string& host, unsigned short port) {
-    if (state != POP3State::CLOSED) {
-        return false;
-    }
-    emails.clear();
-    failedLoginCount = 0;
-
-    if (!TcpClient::open(host, port)) {
-        state = POP3State::CLOSED;
-        return false;
+    if (state != POP3_DISCONNECTED)
+    {
+        cout << "Dang ket noi toi " << serverHost << ". Hay dung lenh close truoc.\n";
+        return;
     }
 
-    localsocket.setTimeOut(30);
+    string host = argv[1];
+    string port = (argc >= 3) ? argv[2] : DEFAULT_PORT;
 
-    std::string greeting;
-    if (!recvSingleLine(greeting)) {
-        close();
-        return false;
-    }
-
-    if (!startsWith(greeting, "+OK")) {
-        close();
-        return false;
-    }
-
-    state = POP3State::AUTHORIZATION;
-    return true;
-}
-
-bool POP3Client::login(const std::string& user, const std::string& pass, std::string& statusMsg) {
-    if (state != POP3State::AUTHORIZATION) {
-        statusMsg = "Phien khong o trang thai AUTHORIZATION.";
-        return false;
-    }
-
-    std::string resp;
-    if (!sendCommand("USER " + user) || !recvSingleLine(resp)) {
-        statusMsg = "Loi giao tiep khi gui lenh USER.";
-        return false;
-    }
-
-    if (!startsWith(resp, "+OK")) {
-        failedLoginCount++;
-        statusMsg = "Lenh USER that bai: " + resp;
-        if (failedLoginCount >= maxLoginAttempts) {
-            std::string quitMsg;
-            quit(quitMsg);
-            statusMsg += " (Vuot qua so lan dang nhap sai cho phep, da dong ket noi).";
-        }
-        return false;
-    }
-
-    if (!sendCommand("PASS " + pass) || !recvSingleLine(resp)) {
-        statusMsg = "Loi giao tiep khi gui lenh PASS.";
-        return false;
-    }
-
-    if (!startsWith(resp, "+OK")) {
-        failedLoginCount++;
-        statusMsg = "Dang nhap that bai: " + resp;
-        if (failedLoginCount >= maxLoginAttempts) {
-            std::string quitMsg;
-            quit(quitMsg);
-            statusMsg += " (Nhap sai qua " + std::to_string(maxLoginAttempts) + " lan, da dong ket noi).";
-        }
-        return false;
-    }
-
-    failedLoginCount = 0;
-    state = POP3State::TRANSACTION;
-
-    int msgCount = 0;
-    long totalBytes = 0;
-    std::string statResp;
-    if (sendCommand("STAT") && recvSingleLine(statResp)) {
-        parseStatResponse(statResp, msgCount, totalBytes);
-    }
-
-    statusMsg = "Dang nhap thanh cong. Tong so thu: " + std::to_string(msgCount) +
-                ", Dung luong: " + std::to_string(totalBytes) + " bytes.";
-    return true;
-}
-
-bool POP3Client::listEmails(std::string& statusMsg) {
-    if (state != POP3State::TRANSACTION) {
-        statusMsg = "Ban chua dang nhap hop thu hoac phien khong o trang thai TRANSACTION.";
-        return false;
-    }
-
-    std::string resp;
-    std::vector<std::string> listLines;
-    if (!sendCommand("LIST") || !recvSingleLine(resp)) {
-        statusMsg = "Loi giao tiep khi gui lenh LIST.";
-        return false;
-    }
-    if (!startsWith(resp, "+OK")) {
-        statusMsg = "Lenh LIST tra ve loi: " + resp;
-        return false;
-    }
-    if (!recvMultiLine(listLines)) {
-        statusMsg = "Loi khi nhan danh sach LIST tu server.";
-        return false;
-    }
-
-    std::vector<std::string> uidlLines;
-    if (!sendCommand("UIDL") || !recvSingleLine(resp)) {
-        statusMsg = "Loi giao tiep khi gui lenh UIDL.";
-        return false;
-    }
-    if (!startsWith(resp, "+OK")) {
-        statusMsg = "Lenh UIDL tra ve loi: " + resp;
-        return false;
-    }
-    if (!recvMultiLine(uidlLines)) {
-        statusMsg = "Loi khi nhan danh sach UIDL tu server.";
-        return false;
-    }
-
-    std::vector<EmailInfo> parsed;
-    parsed.reserve(listLines.size());
-    for (const auto& line : listLines) {
-        int num = 0;
-        long sz = 0;
-        if (parseListLine(line, num, sz)) {
-            EmailInfo info;
-            info.msgNumber = num;
-            info.sizeOctets = sz;
-            info.deleted = false;
-            info.downloaded = false;
-            parsed.push_back(info);
-        }
-    }
-
-    for (const auto& line : uidlLines) {
-        int num = 0;
-        std::string uid;
-        if (parseUidlLine(line, num, uid)) {
-            for (auto& item : parsed) {
-                if (item.msgNumber == num) {
-                    item.uid = uid;
-                    for (const auto& oldItem : emails) {
-                        if (!oldItem.uid.empty() && oldItem.uid == uid) {
-                            item.downloaded = oldItem.downloaded;
-                            item.deleted = oldItem.deleted;
-                            break;
-                        }
-                    }
-                    if (!item.downloaded && isEmailSavedLocally(uid)) {
-                        item.downloaded = true;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    emails = std::move(parsed);
-    statusMsg = "Lay danh sach email thanh cong (" + std::to_string(emails.size()) + " thu).";
-    return true;
-}
-
-bool POP3Client::retrieveEmail(int n, std::string& content, std::string& statusMsg) {
-    if (state != POP3State::TRANSACTION) {
-        statusMsg = "Phien khong o trang thai TRANSACTION.";
-        return false;
-    }
-    if (n <= 0 || static_cast<size_t>(n) > emails.size()) {
-        statusMsg = "So thu tu email khong hop le.";
-        return false;
-    }
-
-    EmailInfo& target = emails[static_cast<size_t>(n - 1)];
-    if (target.deleted) {
-        statusMsg = "Email thu " + std::to_string(n) + " da bi danh dau xoa.";
-        return false;
-    }
-
-    std::string resp;
-    if (!sendCommand("RETR " + std::to_string(n)) || !recvSingleLine(resp)) {
-        statusMsg = "Loi giao tiep khi gui lenh RETR.";
-        return false;
-    }
-    if (!startsWith(resp, "+OK")) {
-        statusMsg = "Server tu choi RETR: " + resp;
-        return false;
-    }
-
-    std::vector<std::string> bodyLines;
-    if (!recvMultiLine(bodyLines)) {
-        statusMsg = "Loi khi doc noi dung email tu server.";
-        return false;
-    }
-
-    content = unstuffAndJoin(bodyLines);
-    target.downloaded = true;
-    statusMsg = "Tai email thu " + std::to_string(n) + " thanh cong.";
-    return true;
-}
-
-bool POP3Client::deleteEmail(int n, std::string& statusMsg) {
-    if (state != POP3State::TRANSACTION) {
-        statusMsg = "Phien khong o trang thai TRANSACTION.";
-        return false;
-    }
-    if (n <= 0 || static_cast<size_t>(n) > emails.size()) {
-        statusMsg = "So thu tu email khong hop le.";
-        return false;
-    }
-
-    EmailInfo& target = emails[static_cast<size_t>(n - 1)];
-    if (target.deleted) {
-        statusMsg = "Email thu " + std::to_string(n) + " da duoc danh dau xoa truoc do.";
-        return false;
-    }
-
-    std::string resp;
-    if (!sendCommand("DELE " + std::to_string(n)) || !recvSingleLine(resp)) {
-        statusMsg = "Loi giao tiep khi gui lenh DELE.";
-        return false;
-    }
-    if (!startsWith(resp, "+OK")) {
-        statusMsg = "Lenh DELE that bai: " + resp;
-        return false;
-    }
-
-    target.deleted = true;
-    statusMsg = "Da danh dau xoa email thu " + std::to_string(n) + " (" + resp + ").";
-    return true;
-}
-
-bool POP3Client::quit(std::string& statusMsg) {
-    if (state == POP3State::CLOSED) {
-        statusMsg = "Phien dang o trang thai CLOSED.";
-        return true;
-    }
-
-    std::string resp;
+    cout << "Dang ket noi toi " << host << ":" << port << " ...\n";
     bool ok = false;
-    if (isConnected() && (state == POP3State::AUTHORIZATION || state == POP3State::TRANSACTION)) {
-        if (state == POP3State::TRANSACTION) {
-            state = POP3State::UPDATE;
-        }
-        if (sendCommand("QUIT") && recvSingleLine(resp)) {
-            ok = startsWith(resp, "+OK");
-        }
+    try
+    {
+        ok = open(host, port);      // TcpClient::open(const string&, const string&)
+    }
+    catch (exception& e)            // vi du port khong hop le
+    {
+        cerr << e.what() << endl;
+        ok = false;
+    }
+    if (!ok)
+    {
+        resetConnection();
+        cout << "Khong the ket noi toi server\n";
+        return;
     }
 
-    close();
-    statusMsg = ok ? ("Dang xuat thanh cong: " + resp) : "Da dong ket noi phien POP3.";
-    return true;
+    localsocket.setTimeOut(30);     // toi da 30 giay cho moi lan doc
+
+    // Server gui loi chao "+OK ..." ngay khi ket noi
+    string text;
+    int r = readStatus(text);
+    if (r == 0)
+    {
+        cout << "Server tu choi ket noi: " << text << endl;
+        resetConnection();
+        return;
+    }
+    if (r < 0) return;
+
+    serverHost = host;
+    state = POP3_AUTHORIZATION;
+    cout << "Ket noi thanh cong. Server: " << text << endl;
+    cout << "Dung lenh login de dang nhap\n";
 }
 
-void POP3Client::close() {
-    if (isConnected()) {
-        TcpClient::close();
+// b) Dang nhap
+void Pop3Client::doLogin(string argv[], int argc)
+{
+    argc = realArgc(argv, argc);
+    if (state == POP3_DISCONNECTED)
+    {
+        cout << "Chua ket noi toi server. Dung lenh: open <host> [port]\n";
+        return;
     }
-    emails.clear();
-    failedLoginCount = 0;
-    state = POP3State::CLOSED;
+    if (state == POP3_TRANSACTION)
+    {
+        cout << "Da dang nhap voi tai khoan " << userName << ". Dung close de dong ket noi\n";
+        return;
+    }
+
+    string user;
+    if (argc >= 2)
+        user = argv[1];
+    else
+    {
+        cout << "Username: " << flush;
+        getline(cin, user);
+    }
+    user = trim(user);
+    if (user.empty())
+    {
+        cout << "Username khong duoc de trong\n";
+        return;
+    }
+    string pass = readPassword("Password: ");
+
+    string text;
+    int r = execCommand("USER " + user, text);
+    if (r != 1)
+    {
+        if (r == 0) cout << "Dang nhap that bai: " << text << endl;
+        return;
+    }
+    r = execCommand("PASS " + pass, text);
+    if (r == 1)
+    {
+        state = POP3_TRANSACTION;
+        userName = user;
+        markedDeleted = 0;
+        setCmdPrompt("pop3 " + userName + "@" + serverHost + "> ");
+        cout << "Dang nhap thanh cong\n";
+    }
+    else if (r == 0)
+    {
+        cout << "Dang nhap that bai: " << text << endl;
+    }
+}
+
+// c) Hien thi danh sach email dang bang
+void Pop3Client::doList(string argv[], int argc)
+{
+    if (!requireLogin()) return;
+
+    string text;
+
+    // LIST -> so thu tu va kich thuoc
+    int r = execCommand("LIST", text);
+    if (r != 1)
+    {
+        if (r == 0) cout << "Loi: " << text << endl;
+        return;
+    }
+    vector< pair<int, unsigned long> > mails;
+    bool ok = readMultiLine([&](const string& line)
+    {
+        istringstream iss(line);
+        int n;
+        unsigned long size;
+        if (iss >> n >> size)
+            mails.push_back(make_pair(n, size));
+    });
+    if (!ok) return;
+
+    // UIDL -> id (unique-id) cua tung thu
+    map<int, string> uids;
+    r = execCommand("UIDL", text);
+    if (r == -1) return;
+    if (r == 1)
+    {
+        ok = readMultiLine([&](const string& line)
+        {
+            istringstream iss(line);
+            int n;
+            string uid;
+            if (iss >> n >> uid)
+                uids[n] = uid;
+        });
+        if (!ok) return;
+    }
+
+    if (mails.empty())
+    {
+        cout << "Hop thu trong\n";
+        return;
+    }
+
+    size_t idW = 2;
+    unsigned long total = 0;
+    for (size_t i = 0; i < mails.size(); i++)
+    {
+        map<int, string>::iterator it = uids.find(mails[i].first);
+        if (it != uids.end()) idW = max(idW, it->second.size());
+        total += mails[i].second;
+    }
+
+    string sep = "+" + string(7, '-') + "+" + string(idW + 2, '-') + "+" + string(16, '-') + "+";
+    cout << sep << "\n";
+    cout << "| " << left << setw(5) << "STT"
+         << " | " << left << setw((int)idW) << "ID"
+         << " | " << right << setw(14) << "Kich thuoc (B)" << " |\n";
+    cout << sep << "\n";
+    for (size_t i = 0; i < mails.size(); i++)
+    {
+        map<int, string>::iterator it = uids.find(mails[i].first);
+        string uid = (it != uids.end()) ? it->second : "-";
+        cout << "| " << right << setw(5) << mails[i].first
+             << " | " << left << setw((int)idW) << uid
+             << " | " << right << setw(14) << mails[i].second << " |\n";
+    }
+    cout << sep << "\n";
+    cout << "Tong cong: " << mails.size() << " thu, " << total << " bytes\n";
+}
+
+// d) Tai 1 email va luu thanh file .eml trong thu muc Inbox
+void Pop3Client::doDownload(string argv[], int argc)
+{
+    argc = realArgc(argv, argc);
+    if (!requireLogin()) return;
+
+    int n;
+    if (argc < 2 || !parseMsgNumber(argv[1], n))
+    {
+        cout << "Cu phap: retr <so thu tu>\n";
+        return;
+    }
+
+    // Lay id de dat ten file (neu server khong ho tro UIDL thi dung ten mac dinh)
+    string text, uid;
+    int r = execCommand("UIDL " + to_string(n), text);
+    if (r == -1) return;
+    if (r == 1)
+    {
+        istringstream iss(text);
+        int num;
+        iss >> num >> uid;
+    }
+    r = execCommand("RETR " + to_string(n), text);
+    if (r != 1)
+    {
+        if (r == 0) cout << "Khong tai duoc thu " << n << ": " << text << endl;
+        return;
+    }
+
+    // Doc toan bo noi dung email (doc het phan hoi de khong lech dong bo giao thuc)
+    string data;
+    bool ok = readMultiLine([&](const string& line)
+    {
+        data += line;
+        data += "\r\n";
+    });
+    if (!ok) return;                        // mat ket noi giua chung, khong luu file do dang
+
+    // Luu thanh Inbox/<id>.eml (khong co id thi dung mail_<stt>)
+    string name = uid.empty() ? "mail_" + to_string(n) : uid;
+    if (!storage.saveEmail(name, data))
+    {
+        cout << "Khong the luu email " << n << " vao thu muc " << INBOX_DIR << endl;
+        return;
+    }
+    cout << "Da tai thu " << n << " ve file " << storage.getEmailFilePath(name)
+         << " (" << data.size() << " bytes)\n";
+}
+
+// e) Danh dau xoa 1 email
+void Pop3Client::doDelete(string argv[], int argc)
+{
+    argc = realArgc(argv, argc);
+    if (!requireLogin()) return;
+
+    int n;
+    if (argc < 2 || !parseMsgNumber(argv[1], n))
+    {
+        cout << "Cu phap: dele <so thu tu>\n";
+        return;
+    }
+
+    string text;
+    int r = execCommand("DELE " + to_string(n), text);
+    if (r == 1)
+    {
+        markedDeleted++;
+        cout << "Da danh dau xoa thu " << n
+             << ". Thu se bi xoa that khi thoat chuong trinh (quit)\n";
+    }
+    else if (r == 0)
+    {
+        cout << "Khong danh dau xoa duoc thu " << n << ": " << text << endl;
+    }
+}
+
+// close: dong ket noi hien tai (khong gui QUIT, cac thu danh dau xoa se KHONG bi xoa)
+void Pop3Client::doClose(string argv[], int argc)
+{
+    if (state == POP3_DISCONNECTED)
+    {
+        cout << "Chua ket noi toi server\n";
+        return;
+    }
+    if (markedDeleted > 0)
+        cout << "Luu y: " << markedDeleted << " thu da danh dau xoa se khong bi xoa (chua gui QUIT)\n";
+    resetConnection();
+    cout << "Da dong ket noi\n";
+}
+
+// Gui QUIT (server xoa that cac thu da danh dau) roi ngat ket noi
+void Pop3Client::doLogout(string argv[], int argc)
+{
+    if (state == POP3_DISCONNECTED)
+    {
+        cout << "Chua ket noi toi server\n";
+        return;
+    }
+
+    bool wasLoggedIn = (state == POP3_TRANSACTION);
+    int deleted = markedDeleted;
+
+    string text;
+    int r = execCommand("QUIT", text);
+    if (r == 1)
+    {
+        cout << "Da dang xuat";
+        if (wasLoggedIn && deleted > 0)
+            cout << " (da xoa " << deleted << " thu tren server)";
+        cout << "\n";
+    }
+    else if (r == 0)
+    {
+        cout << "Server bao loi khi dang xuat: " << text << endl;
+    }
+    resetConnection();
 }
