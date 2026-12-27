@@ -79,6 +79,7 @@ void Pop3Client::initCmd()
     addCmd("help",     CLI_CAST(&Pop3Client::doHelp));
     addCmd("open",     CLI_CAST(&Pop3Client::doConnect));
     addCmd("login",    CLI_CAST(&Pop3Client::doLogin));
+    addCmd("stat",     CLI_CAST(&Pop3Client::doStat));
     addCmd("list",     CLI_CAST(&Pop3Client::doList));
     addCmd("retr",     CLI_CAST(&Pop3Client::doDownload));
     addCmd("dele",     CLI_CAST(&Pop3Client::doDelete));
@@ -191,6 +192,7 @@ void Pop3Client::doHelp(string argv[], int argc)
     cout << "Danh sach lenh:\n"
          << "  open <host> [port]  Ket noi POP3 server (mac dinh port 110)\n"
          << "  login <user>        Dang nhap (nhap user truoc, sau do nhap mat khau)\n"
+         << "  stat                Xem so thu va tong dung luong (STAT)\n"
          << "  list                Xem danh sach email (LIST / UIDL)\n"
          << "  retr <stt>          Tai email ve thu muc " << INBOX_DIR << " (.eml)\n"
          << "  dele <stt>          Danh dau xoa email (DELE)\n"
@@ -305,6 +307,29 @@ void Pop3Client::doLogin(string argv[], int argc)
     {
         cout << "Dang nhap that bai: " << text << endl;
     }
+}
+
+// Xem so thu va tong dung luong hop thu
+void Pop3Client::doStat(string argv[], int argc)
+{
+    if (!requireLogin()) return;
+
+    string text;
+    int r = execCommand("STAT", text);
+    if (r == -1) return;                  // mat ket noi, da thong bao roi
+    if (r == 0)
+    {
+        cout << "Loi: " << text << endl;
+        return;
+    }
+
+    // Phan hoi: +OK <so thu> <tong so byte>
+    istringstream iss(text);              // text da bo "+OK"
+    unsigned long count, size;
+    if (iss >> count >> size)
+        cout << "Hop thu co " << count << " thu, " << size << " bytes\n";
+    else
+        cout << "Phan hoi STAT khong hop le: " << text << endl;
 }
 
 // c) Hien thi danh sach email dang bang

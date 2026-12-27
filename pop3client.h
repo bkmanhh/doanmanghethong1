@@ -45,6 +45,7 @@ private:
     void doHelp(string argv[], int argc);
     void doConnect(string argv[], int argc);    // open  <host> [port]
     void doLogin(string argv[], int argc);      // login <user>
+    void doStat(string argv[], int argc);       // stat
     void doList(string argv[], int argc);       // list
     void doDownload(string argv[], int argc);   // retr  <stt>
     void doDelete(string argv[], int argc);     // dele  <stt>
