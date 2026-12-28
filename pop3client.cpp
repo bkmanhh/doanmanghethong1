@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 
 #ifdef _WIN32
 #include <conio.h>
@@ -291,7 +292,15 @@ void Pop3Client::doConnect(string argv[], int argc)
     bool ok = false;
     try
     {
+        auto t0 = chrono::steady_clock::now();
         ok = open(host, port);      // TcpClient::open(const string&, const string&)
+        if (ok)
+        {
+            chrono::duration<double, milli> ms = chrono::steady_clock::now() - t0;
+            char info[64];
+            snprintf(info, sizeof(info), "Thoi gian ket noi: %.2f ms", ms.count());
+            cout << info << endl;
+        }
     }
     catch (exception& e)            // vi du port khong hop le
     {
@@ -498,6 +507,7 @@ void Pop3Client::doDownload(string argv[], int argc)
         int num;
         iss >> num >> uid;
     }
+    auto t0 = chrono::steady_clock::now();
     r = execCommand("RETR " + to_string(n), text);
     if (r != 1)
     {
@@ -513,6 +523,7 @@ void Pop3Client::doDownload(string argv[], int argc)
         data += "\r\n";
     });
     if (!ok) return;                        // mat ket noi giua chung, khong luu file do dang
+    chrono::duration<double> sec = chrono::steady_clock::now() - t0;
 
     // Luu thanh Inbox/<id>.eml (khong co id thi dung mail_<stt>)
     string name = uid.empty() ? "mail_" + to_string(n) : uid;
@@ -523,6 +534,13 @@ void Pop3Client::doDownload(string argv[], int argc)
     }
     cout << "Da tai thu " << n << " ve file " << storage.getEmailFilePath(name)
          << " (" << data.size() << " bytes)\n";
+    if (sec.count() > 0)
+    {
+        char info[96];
+        snprintf(info, sizeof(info), "Thoi gian tai: %.3f s, toc do: %.2f KB/s",
+                 sec.count(), data.size() / 1024.0 / sec.count());
+        cout << info << endl;
+    }
 }
 
 // e) Danh dau xoa 1 email
