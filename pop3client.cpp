@@ -12,6 +12,13 @@
 #include <cstdio>
 #include <cstdlib>
 
+#ifdef _WIN32
+#include <conio.h>
+#else
+#include <termios.h>
+#include <unistd.h>
+#endif
+
 using namespace std;
 
 static const unsigned int LINE_BUF = 8192;      // kich thuoc buffer doc 1 dong
@@ -47,12 +54,73 @@ static bool parseMsgNumber(const string& s, int& n)
     return n > 0;
 }
 
-// Nhap mat khau (hien ro ky tu khi go)
+// Nhap mat khau: moi ky tu go vao hien thanh dau '*', ho tro phim Backspace
 static string readPassword(const string& prompt)
 {
     string pw;
     cout << prompt << flush;
-    getline(cin, pw);
+#ifdef _WIN32
+    int ch;
+    while ((ch = _getch()) != '\r' && ch != '\n')
+    {
+        if (ch == 3)                                // Ctrl+C: huy nhap
+        {
+            pw.clear();
+            break;
+        }
+        else if (ch == 0 || ch == 224)              // phim dac biet (mui ten, F1...)
+        {
+            _getch();
+        }
+        else if (ch == '\b' || ch == 127)           // Backspace
+        {
+            if (!pw.empty())
+            {
+                pw.erase(pw.size() - 1);
+                cout << "\b \b" << flush;
+            }
+        }
+        else if (ch >= 32)
+        {
+            pw += (char)ch;
+            cout << '*' << flush;
+        }
+    }
+#else
+    termios oldt, newt;
+    if (tcgetattr(STDIN_FILENO, &oldt) == 0)
+    {
+        newt = oldt;
+        newt.c_lflag &= ~(ECHO | ICANON);           // tat echo, doc tung ky tu
+        newt.c_cc[VMIN] = 1;
+        newt.c_cc[VTIME] = 0;
+        tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+
+        char c;
+        while (read(STDIN_FILENO, &c, 1) == 1 && c != '\n' && c != '\r')
+        {
+            if (c == 127 || c == '\b')              // Backspace
+            {
+                if (!pw.empty())
+                {
+                    pw.erase(pw.size() - 1);
+                    cout << "\b \b" << flush;
+                }
+            }
+            else if ((unsigned char)c >= 32)
+            {
+                pw += c;
+                cout << '*' << flush;
+            }
+        }
+        tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+    }
+    else
+    {
+        getline(cin, pw);                           // stdin khong phai terminal
+    }
+#endif
+    cout << endl;
     return pw;
 }
 
